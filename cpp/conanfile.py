@@ -141,6 +141,13 @@ class StorageConan(ConanFile):
         # macOS cannot build opentelemetry-cpp with shared=True.
         if self.settings.os == "Linux":
             self.options["opentelemetry-cpp"].shared = True
+        if self.settings.os == "Linux" and self.settings.arch in ("x86_64", "x86"):
+            # Pin a non-AVX-512 OpenBLAS target for native x86 builds: on
+            # AVX-512-capable build hosts the auto-detected SKYLAKEX target
+            # compiles AVX-512 kernels that fail with GCC 11 ("inlining failed
+            # in call to 'always_inline' '_mm512_*': target specific option
+            # mismatch"), breaking cold dependency rebuilds on such runners.
+            self.options["openblas"].target = "SANDYBRIDGE"
         self.options["arrow"].with_azure = True
         if self.options.with_jni and self.settings.os != "Macos":
             self.options["arrow"].shared = True
