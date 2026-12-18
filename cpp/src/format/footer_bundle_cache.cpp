@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include "footer_bundle_internal.h"
+#include "footer_bundle_diag.h"
 
 #include <algorithm>
+#include <chrono>
 #include <arrow/api.h>
 #include <arrow/io/memory.h>
 #include <folly/executors/InlineExecutor.h>
@@ -102,13 +104,54 @@ ShardResult parse_shard(const std::shared_ptr<arrow::Buffer>& bytes, int64_t exp
 }
 
 ShardResult read_shard(const api::FooterBundleInfo& bundle, const std::shared_ptr<const api::Properties>& properties) {
-  ARROW_ASSIGN_OR_RAISE(auto input, open_shard_file(bundle, properties));
+  auto& diag = footer_bundle::DiagCounters::Instance();
+  const auto read_n = diag.bundle_shard_read.fetch_add(1, std::memory_order_relaxed) + 1;
+  const auto t0 = std::chrono::steady_clock::now();
+  auto finish_log = [&](const ShardResult& res, bool used_talon) {
+    const auto elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (res.ok()) {
+      diag.bundle_shard_read_ok.fetch_add(1, std::memory_order_relaxed);
+      diag.bundle_shard_read_bytes.fetch_add(static_cast<uint64_t>(bundle.file_size), std::memory_order_relaxed);
+      LOG_STORAGE_WARNING_ << "[FB_DIAG][SHARD_SYNC #" << read_n << "] ok path=" << bundle.path
+                           << " size=" << bundle.file_size << " entries=" << (*res)->entries.size()
+                           << " talon=" << (used_talon ? "true" : "false") << " elapsed_us=" << elapsed_us << " | "
+                           << diag.Snapshot();
+    } else {
+      diag.bundle_shard_read_err.fetch_add(1, std::memory_order_relaxed);
+      LOG_STORAGE_WARNING_ << "[FB_DIAG][SHARD_SYNC #" << read_n << "] err path=" << bundle.path
+                           << " size=" << bundle.file_size << " talon=" << (used_talon ? "true" : "false")
+                           << " elapsed_us=" << elapsed_us << " status=" << res.status().ToString() << " | "
+                           << diag.Snapshot();
+    }
+  };
+  auto input_res = open_shard_file(bundle, properties);
+  if (!input_res.ok()) {
+    ShardResult err(input_res.status());
+    finish_log(err, false);
+    return err;
+  }
+  auto input = std::move(input_res).ValueUnsafe();
   auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(input.get());
+  const bool used_talon = talon_file != nullptr;
+  if (used_talon) {
+    diag.bundle_shard_read_talon.fetch_add(1, std::memory_order_relaxed);
+  }
   auto bytes = talon_file ? talon_file->ReadExact(0, bundle.file_size) : input->ReadAt(0, bundle.file_size);
   auto close_status = input->Close();
-  ARROW_RETURN_NOT_OK(bytes.status());
-  ARROW_RETURN_NOT_OK(close_status);
-  return parse_shard(*bytes, bundle.file_size);
+  if (!bytes.ok()) {
+    ShardResult err(bytes.status());
+    finish_log(err, used_talon);
+    return err;
+  }
+  if (!close_status.ok()) {
+    ShardResult err(close_status);
+    finish_log(err, used_talon);
+    return err;
+  }
+  auto parsed = parse_shard(*bytes, bundle.file_size);
+  finish_log(parsed, used_talon);
+  return parsed;
 }
 
 template <typename T>
@@ -122,23 +165,54 @@ folly::SemiFuture<ShardResult> read_shard_async(const api::FooterBundleInfo& bun
                                                 const std::shared_ptr<const api::Properties>& properties) {
   return folly::makeSemiFuture().deferExValue(
       [bundle, properties](folly::Executor::KeepAlive<> executor, folly::Unit) -> folly::SemiFuture<ShardResult> {
+        auto& diag = footer_bundle::DiagCounters::Instance();
+        const auto read_n = diag.bundle_shard_read.fetch_add(1, std::memory_order_relaxed) + 1;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto finish_log = [bundle, read_n, t0](const ShardResult& res, bool used_talon) {
+          auto& d = footer_bundle::DiagCounters::Instance();
+          const auto elapsed_us =
+              std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+          if (res.ok()) {
+            d.bundle_shard_read_ok.fetch_add(1, std::memory_order_relaxed);
+            d.bundle_shard_read_bytes.fetch_add(static_cast<uint64_t>(bundle.file_size), std::memory_order_relaxed);
+            LOG_STORAGE_WARNING_ << "[FB_DIAG][SHARD_ASYNC #" << read_n << "] ok path=" << bundle.path
+                                 << " size=" << bundle.file_size << " entries=" << (*res)->entries.size()
+                                 << " talon=" << (used_talon ? "true" : "false") << " elapsed_us=" << elapsed_us
+                                 << " | " << d.Snapshot();
+          } else {
+            d.bundle_shard_read_err.fetch_add(1, std::memory_order_relaxed);
+            LOG_STORAGE_WARNING_ << "[FB_DIAG][SHARD_ASYNC #" << read_n << "] err path=" << bundle.path
+                                 << " size=" << bundle.file_size << " talon=" << (used_talon ? "true" : "false")
+                                 << " elapsed_us=" << elapsed_us << " status=" << res.status().ToString() << " | "
+                                 << d.Snapshot();
+          }
+        };
         if (!executor || dynamic_cast<folly::InlineLikeExecutor*>(executor.get()) != nullptr) {
-          return folly::makeSemiFuture(
-              ShardResult(arrow::Status::Invalid("Footer bundle async reads require a non-inline Folly executor")));
+          ShardResult err(arrow::Status::Invalid("Footer bundle async reads require a non-inline Folly executor"));
+          finish_log(err, false);
+          return folly::makeSemiFuture(std::move(err));
         }
         auto input = open_shard_file(bundle, properties);
         if (!input.ok()) {
-          return folly::makeSemiFuture(ShardResult(input.status()));
+          ShardResult err(input.status());
+          finish_log(err, false);
+          return folly::makeSemiFuture(std::move(err));
         }
         auto file = std::move(input).ValueUnsafe();
         if (auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get())) {
           auto maybe_buf = arrow::AllocateResizableBuffer(bundle.file_size, file->io_context().pool());
           if (!maybe_buf.ok()) {
             (void)file->Close();
-            return folly::makeSemiFuture(ShardResult(maybe_buf.status()));
+            ShardResult err(maybe_buf.status());
+            finish_log(err, false);
+            return folly::makeSemiFuture(std::move(err));
           }
           auto buf = std::shared_ptr<arrow::ResizableBuffer>(std::move(maybe_buf).ValueUnsafe());
           auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(async_file);
+          const bool used_talon = talon_file != nullptr;
+          if (used_talon) {
+            diag.bundle_shard_read_talon.fetch_add(1, std::memory_order_relaxed);
+          }
           auto read_future = talon_file ? talon_file->ReadExactAtAsync(0, bundle.file_size, buf->mutable_data())
                                         : async_file->ReadAtAsyncInto(0, bundle.file_size, buf->mutable_data());
           using Completion = AsyncReadCompletion<int64_t>;
@@ -153,14 +227,26 @@ folly::SemiFuture<ShardResult> read_shard_async(const api::FooterBundleInfo& bun
             });
           });
           return std::move(future).deferValue(
-              [expected_size = bundle.file_size](Completion completion) mutable -> ShardResult {
+              [expected_size = bundle.file_size, finish_log, used_talon](Completion completion) mutable -> ShardResult {
                 auto close_status = completion.file->Close();
-                ARROW_RETURN_NOT_OK(completion.result.status());
-                ARROW_RETURN_NOT_OK(close_status);
-                if (*completion.result != expected_size) {
-                  return arrow::Status::IOError("Short footer bundle read");
+                if (!completion.result.ok()) {
+                  ShardResult err(completion.result.status());
+                  finish_log(err, used_talon);
+                  return err;
                 }
-                return parse_shard(completion.buf, expected_size);
+                if (!close_status.ok()) {
+                  ShardResult err(close_status);
+                  finish_log(err, used_talon);
+                  return err;
+                }
+                if (*completion.result != expected_size) {
+                  ShardResult err(arrow::Status::IOError("Short footer bundle read"));
+                  finish_log(err, used_talon);
+                  return err;
+                }
+                auto parsed = parse_shard(completion.buf, expected_size);
+                finish_log(parsed, used_talon);
+                return parsed;
               });
         }
         using Completion = AsyncReadCompletion<std::shared_ptr<arrow::Buffer>>;
@@ -176,11 +262,21 @@ folly::SemiFuture<ShardResult> read_shard_async(const api::FooterBundleInfo& bun
           });
         });
         return std::move(future).deferValue(
-            [expected_size = bundle.file_size](Completion completion) mutable -> ShardResult {
+            [expected_size = bundle.file_size, finish_log](Completion completion) mutable -> ShardResult {
               auto close_status = completion.file->Close();
-              ARROW_RETURN_NOT_OK(completion.result.status());
-              ARROW_RETURN_NOT_OK(close_status);
-              return parse_shard(*completion.result, expected_size);
+              if (!completion.result.ok()) {
+                ShardResult err(completion.result.status());
+                finish_log(err, false);
+                return err;
+              }
+              if (!close_status.ok()) {
+                ShardResult err(close_status);
+                finish_log(err, false);
+                return err;
+              }
+              auto parsed = parse_shard(*completion.result, expected_size);
+              finish_log(parsed, false);
+              return parsed;
             });
       });
 }

@@ -49,6 +49,7 @@
 #include <parquet/type_fwd.h>
 
 #include "format/parquet/parquet_common.h"
+#include "format/footer_bundle_diag.h"
 #include "milvus-storage/format/footer_bundle.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/constants.h"
@@ -373,6 +374,8 @@ static ::parquet::ReaderProperties make_reader_properties(
 static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_ptr<arrow::io::RandomAccessFile>& file,
                                                              uint64_t file_size,
                                                              uint64_t footer_size) {
+  auto& diag = footer_bundle::DiagCounters::Instance();
+  diag.native_footer_hint_read.fetch_add(1, std::memory_order_relaxed);
   const auto offset = static_cast<int64_t>(file_size - footer_size);
   const auto size = static_cast<int64_t>(footer_size);
   std::shared_ptr<arrow::Buffer> suffix;
@@ -390,6 +393,9 @@ static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_p
       return nullptr;
     }
     const auto bytes_read = *read_result;
+    if (bytes_read > 0) {
+      diag.native_footer_read_bytes.fetch_add(static_cast<uint64_t>(bytes_read), std::memory_order_relaxed);
+    }
     if (bytes_read < 0 || bytes_read > size || !buf->Resize(bytes_read).ok()) {
       return nullptr;
     }
@@ -400,6 +406,9 @@ static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_p
       return nullptr;
     }
     suffix = *suffix_result;
+    if (suffix && suffix->size() > 0) {
+      diag.native_footer_read_bytes.fetch_add(static_cast<uint64_t>(suffix->size()), std::memory_order_relaxed);
+    }
   }
   if (!suffix || suffix->size() < kParquetFooterTrailerSize) {
     return nullptr;
@@ -732,8 +741,16 @@ arrow::Result<std::shared_ptr<ParquetFormatReader>> ParquetFormatReader::MetaTra
   const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
 
   std::shared_ptr<::parquet::FileMetaData> parquet_metadata;
+  auto& diag = footer_bundle::DiagCounters::Instance();
+  const auto create_n = diag.create_from_metadata_calls.fetch_add(1, std::memory_order_relaxed) + 1;
   if (!key_retriever) {
     parquet_metadata = metadata->payload.parquet_metadata;
+    diag.create_from_metadata_reused_footer.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    diag.create_from_metadata_reread_footer.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (create_n == 1 || create_n == 100 || create_n % 500 == 0) {
+    diag.LogMilestone("CREATE_FROM_META", create_n);
   }
 
   ARROW_ASSIGN_OR_RAISE(auto file_reader,
@@ -900,9 +917,15 @@ class ParquetOpenFile final : public arrow::io::RandomAccessFile {
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override {
     if (reading_footer_) {
-      if (auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file_.get())) {
-        return talon_file->ReadExact(position, nbytes);
+      arrow::Result<std::shared_ptr<arrow::Buffer>> res =
+          dynamic_cast<talon::internal::TalonInputFile*>(file_.get())
+              ? dynamic_cast<talon::internal::TalonInputFile*>(file_.get())->ReadExact(position, nbytes)
+              : file_->ReadAt(position, nbytes);
+      if (res.ok() && *res && (*res)->size() > 0) {
+        footer_bundle::DiagCounters::Instance().native_footer_read_bytes.fetch_add(
+            static_cast<uint64_t>((*res)->size()), std::memory_order_relaxed);
       }
+      return res;
     }
     return file_->ReadAt(position, nbytes);
   }
@@ -910,7 +933,14 @@ class ParquetOpenFile final : public arrow::io::RandomAccessFile {
                                                           int64_t position,
                                                           int64_t nbytes) override {
     if (executor_) {
-      return read_footer_range_async(file_, position, nbytes, executor_);
+      return read_footer_range_async(file_, position, nbytes, executor_)
+          .Then([](const std::shared_ptr<arrow::Buffer>& buf) -> arrow::Result<std::shared_ptr<arrow::Buffer>> {
+            if (buf && buf->size() > 0) {
+              footer_bundle::DiagCounters::Instance().native_footer_read_bytes.fetch_add(
+                  static_cast<uint64_t>(buf->size()), std::memory_order_relaxed);
+            }
+            return buf;
+          });
     }
     return file_->ReadAsync(io_context, position, nbytes);
   }
@@ -994,9 +1024,14 @@ static arrow::Future<std::shared_ptr<::parquet::FileMetaData>> read_footer_async
     return MetadataFuture::MakeFinished(nullptr);
   }
 
+  footer_bundle::DiagCounters::Instance().native_footer_hint_read.fetch_add(1, std::memory_order_relaxed);
   auto footer_future = read_footer_range_async(file, file_size - footer_size, footer_size, executor);
   return footer_future.Then([file, file_size, footer_size, reader_properties = std::move(reader_properties),
                              executor](const std::shared_ptr<arrow::Buffer>& footer_buffer) mutable -> MetadataFuture {
+    if (footer_buffer && footer_buffer->size() > 0) {
+      footer_bundle::DiagCounters::Instance().native_footer_read_bytes.fetch_add(
+          static_cast<uint64_t>(footer_buffer->size()), std::memory_order_relaxed);
+    }
     auto maybe_metadata_length = try_parse_footer_length(footer_buffer, footer_size, file_size);
     if (!maybe_metadata_length) {
       return MetadataFuture::MakeFinished(nullptr);

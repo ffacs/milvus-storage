@@ -15,6 +15,7 @@
 #include "footer_bundle_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <vector>
@@ -115,6 +116,7 @@ arrow::Status build_group(const std::string& base_path,
                           api::ColumnGroup& group,
                           const std::shared_ptr<const api::Properties>& properties,
                           const FooterBundleBuildOptions& options) {
+  const auto build_start = std::chrono::steady_clock::now();
   // Sort and deduplicate paths, keeping known file sizes for head-skipping and backfilling after writing.
   std::vector<FileEntry> entries;
   entries.reserve(group.files.size());
@@ -209,6 +211,16 @@ arrow::Status build_group(const std::string& base_path,
   if (built_bundles.empty()) {
     return arrow::Status::OK();
   }
+
+  int64_t total_bundle_bytes = 0;
+  for (const auto& b : built_bundles) {
+    total_bundle_bytes += b.file_size;
+  }
+  const auto build_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - build_start).count();
+  LOG_STORAGE_WARNING_ << "[FB_DIAG][BUILD] base_path=" << base_path << " files=" << entries.size()
+                       << " bundles=" << built_bundles.size() << " total_bundle_bytes=" << total_bundle_bytes
+                       << " elapsed_ms=" << build_ms;
 
   group.footer_bundles = std::move(built_bundles);
   for (auto& file : group.files) {

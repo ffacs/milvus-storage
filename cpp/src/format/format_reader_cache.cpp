@@ -22,6 +22,7 @@
 #include <glog/raw_logging.h>
 
 #include "milvus-storage/common/log.h"
+#include "footer_bundle_diag.h"
 
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
@@ -328,22 +329,66 @@ arrow::Result<FormatReader::MetadataPtr<ReaderT>> MetadataCache::load_metadata(
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) const {
+  auto& diag = footer_bundle::DiagCounters::Instance();
+  diag.metadata_load_calls.fetch_add(1, std::memory_order_relaxed);
   if (!enabled()) {
+    diag.metadata_cache_disabled.fetch_add(1, std::memory_order_relaxed);
+    if (key_retriever) {
+      diag.key_retriever_present.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto native_n = diag.native_metadata_load.fetch_add(1, std::memory_order_relaxed) + 1;
+    diag.LogMilestone("NATIVE_LOAD_NOCACHE", native_n);
     return FormatReader::load_metadata<ReaderT>(file, properties, key_retriever);
   }
-  return get<ReaderT>()->get_or_open(
+  bool loader_ran = false;
+  auto res = get<ReaderT>()->get_or_open(
       ReaderT::MetaTrait::cache_key(file, properties), [&]() -> arrow::Result<FormatReader::MetadataPtr<ReaderT>> {
+        loader_ran = true;
+        const auto miss_n = diag.metadata_distinct_miss.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (key_retriever) {
+          diag.key_retriever_present.fetch_add(1, std::memory_order_relaxed);
+        }
         if constexpr (FormatReaderWithFooterBundle<ReaderT>) {
-          for (const auto& bundle : matching_bundles(column_group.footer_bundles, file.path, properties)) {
+          const bool fb_enabled =
+              properties && api::GetValueNoError<bool>(properties, PROPERTY_READER_FOOTER_BUNDLE_ENABLE);
+          auto candidates = matching_bundles(column_group.footer_bundles, file.path, properties);
+          if (miss_n == 1 || miss_n % 100 == 1) {
+            LOG_STORAGE_WARNING_ << "[FB_DIAG][MISS_SAMPLE_SYNC #" << miss_n << "] file=" << file.path
+                                 << " bundles=" << column_group.footer_bundles.size()
+                                 << " reader_fb_enable=" << (fb_enabled ? "true" : "false")
+                                 << " candidates=" << candidates.size()
+                                 << " key_retriever=" << (key_retriever ? "true" : "false")
+                                 << " file_size=" << file.Get<uint64_t>(api::kPropertyFileSize)
+                                 << " footer_size=" << file.Get<uint64_t>(api::kPropertyFooterSize);
+          }
+          if (column_group.footer_bundles.empty()) {
+            diag.bundle_skip_empty.fetch_add(1, std::memory_order_relaxed);
+          } else if (!fb_enabled) {
+            diag.bundle_skip_disabled.fetch_add(1, std::memory_order_relaxed);
+          } else if (candidates.empty()) {
+            diag.bundle_skip_nomatch.fetch_add(1, std::memory_order_relaxed);
+          }
+          for (const auto& bundle : candidates) {
             auto result = decode_footer<ReaderT>(take_footer(bundle, file.path, properties), bundle, file, properties,
                                                  key_retriever);
             if (result.ok()) {
+              const auto ok_n = diag.bundle_decode_success.fetch_add(1, std::memory_order_relaxed) + 1;
+              diag.LogMilestone("BUNDLE_DECODE_OK", ok_n);
               return result;
             }
+            const auto fb_err = diag.bundle_failure_fallback.fetch_add(1, std::memory_order_relaxed) + 1;
+            diag.LogMilestone("BUNDLE_FALLBACK", fb_err);
           }
         }
+        const auto native_n = diag.native_metadata_load.fetch_add(1, std::memory_order_relaxed) + 1;
+        diag.LogMilestone("NATIVE_LOAD", native_n);
         return FormatReader::load_metadata<ReaderT>(file, properties, key_retriever);
       });
+  if (!loader_ran) {
+    const auto hit_n = diag.metadata_cache_hit.fetch_add(1, std::memory_order_relaxed) + 1;
+    diag.LogMilestone("CACHE_HIT", hit_n);
+  }
+  return res;
 }
 
 template <typename ReaderT>
@@ -353,7 +398,12 @@ folly::SemiFuture<arrow::Result<FormatReader::MetadataPtr<ReaderT>>> MetadataCac
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) const {
   using Result = arrow::Result<FormatReader::MetadataPtr<ReaderT>>;
+  auto& diag = footer_bundle::DiagCounters::Instance();
+  diag.metadata_load_calls.fetch_add(1, std::memory_order_relaxed);
   auto native = [file, properties, key_retriever]() {
+    auto& d = footer_bundle::DiagCounters::Instance();
+    const auto native_n = d.native_metadata_load.fetch_add(1, std::memory_order_relaxed) + 1;
+    d.LogMilestone("NATIVE_LOAD_ASYNC", native_n);
     if constexpr (FormatReaderWithAsyncMetadata<ReaderT>) {
       return ReaderT::MetaTrait::load_metadata_async(file, properties, key_retriever);
     } else {
@@ -361,34 +411,119 @@ folly::SemiFuture<arrow::Result<FormatReader::MetadataPtr<ReaderT>>> MetadataCac
     }
   };
   if (!enabled()) {
+    diag.metadata_cache_disabled.fetch_add(1, std::memory_order_relaxed);
+    if (key_retriever) {
+      diag.key_retriever_present.fetch_add(1, std::memory_order_relaxed);
+    }
     return native();
   }
   auto cache = get<ReaderT>();
   auto key = ReaderT::MetaTrait::cache_key(file, properties);
+  auto loader_ran = std::make_shared<std::atomic<bool>>(false);
   if constexpr (!FormatReaderWithFooterBundle<ReaderT>) {
-    return cache->get_or_open_async(key, native);
+    return cache
+        ->get_or_open_async(key,
+                            [loader_ran, key_retriever, native] {
+                              loader_ran->store(true, std::memory_order_relaxed);
+                              auto& d = footer_bundle::DiagCounters::Instance();
+                              d.metadata_distinct_miss.fetch_add(1, std::memory_order_relaxed);
+                              if (key_retriever) {
+                                d.key_retriever_present.fetch_add(1, std::memory_order_relaxed);
+                              }
+                              return native();
+                            })
+        .deferValue([loader_ran](Result r) {
+          if (!loader_ran->load(std::memory_order_relaxed)) {
+            auto& d = footer_bundle::DiagCounters::Instance();
+            const auto hit_n = d.metadata_cache_hit.fetch_add(1, std::memory_order_relaxed) + 1;
+            d.LogMilestone("CACHE_HIT_ASYNC", hit_n);
+          }
+          return r;
+        });
   } else {
     auto candidates = matching_bundles(column_group.footer_bundles, file.path, properties);
+    const size_t total_bundles = column_group.footer_bundles.size();
+    const bool fb_enabled =
+        properties && api::GetValueNoError<bool>(properties, PROPERTY_READER_FOOTER_BUNDLE_ENABLE);
+    auto record_miss = [loader_ran, file, key_retriever, total_bundles, fb_enabled,
+                        cand_count = candidates.size()]() {
+      loader_ran->store(true, std::memory_order_relaxed);
+      auto& d = footer_bundle::DiagCounters::Instance();
+      const auto miss_n = d.metadata_distinct_miss.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (key_retriever) {
+        d.key_retriever_present.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (miss_n == 1 || miss_n % 100 == 1) {
+        LOG_STORAGE_WARNING_ << "[FB_DIAG][MISS_SAMPLE_ASYNC #" << miss_n << "] file=" << file.path << " bundles=" << total_bundles
+                             << " reader_fb_enable=" << (fb_enabled ? "true" : "false")
+                             << " candidates=" << cand_count
+                             << " key_retriever=" << (key_retriever ? "true" : "false")
+                             << " file_size=" << file.Get<uint64_t>(api::kPropertyFileSize)
+                             << " footer_size=" << file.Get<uint64_t>(api::kPropertyFooterSize);
+      }
+      if (total_bundles == 0) {
+        d.bundle_skip_empty.fetch_add(1, std::memory_order_relaxed);
+      } else if (!fb_enabled) {
+        d.bundle_skip_disabled.fetch_add(1, std::memory_order_relaxed);
+      } else if (cand_count == 0) {
+        d.bundle_skip_nomatch.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
     if (candidates.empty()) {
-      return cache->get_or_open_async(key, native);
+      return cache
+          ->get_or_open_async(key,
+                              [record_miss, native] {
+                                record_miss();
+                                return native();
+                              })
+          .deferValue([loader_ran](Result r) {
+            if (!loader_ran->load(std::memory_order_relaxed)) {
+              auto& d = footer_bundle::DiagCounters::Instance();
+              const auto hit_n = d.metadata_cache_hit.fetch_add(1, std::memory_order_relaxed) + 1;
+              d.LogMilestone("CACHE_HIT_ASYNC", hit_n);
+            }
+            return r;
+          });
     }
-    return cache->get_or_open_async(
-        key, [self = *this, candidates = std::move(candidates), file, properties, key_retriever, native] {
-          auto pending = folly::makeSemiFuture(Result(arrow::Status::KeyError("No matching footer bundle")));
-          for (const auto& bundle : candidates) {
-            pending = std::move(pending).deferValue(
-                [self, bundle, file, properties, key_retriever](Result previous) -> folly::SemiFuture<Result> {
-                  if (previous.ok()) {
-                    return folly::makeSemiFuture(std::move(previous));
-                  }
-                  return self.take_footer_async(bundle, file.path, properties)
-                      .deferValue([bundle, file, properties, key_retriever](arrow::Result<FooterBytes> footer) {
-                        return decode_footer<ReaderT>(std::move(footer), bundle, file, properties, key_retriever);
-                      });
-                });
+    return cache
+        ->get_or_open_async(
+            key,
+            [self = *this, candidates = std::move(candidates), file, properties, key_retriever, native, record_miss] {
+              record_miss();
+              auto pending = folly::makeSemiFuture(Result(arrow::Status::KeyError("No matching footer bundle")));
+              for (const auto& bundle : candidates) {
+                pending = std::move(pending).deferValue(
+                    [self, bundle, file, properties, key_retriever](Result previous) -> folly::SemiFuture<Result> {
+                      if (previous.ok()) {
+                        return folly::makeSemiFuture(std::move(previous));
+                      }
+                      return self.take_footer_async(bundle, file.path, properties)
+                          .deferValue([bundle, file, properties, key_retriever](arrow::Result<FooterBytes> footer) {
+                            auto decoded =
+                                decode_footer<ReaderT>(std::move(footer), bundle, file, properties, key_retriever);
+                            auto& d = footer_bundle::DiagCounters::Instance();
+                            if (decoded.ok()) {
+                              const auto ok_n = d.bundle_decode_success.fetch_add(1, std::memory_order_relaxed) + 1;
+                              d.LogMilestone("BUNDLE_DECODE_OK", ok_n);
+                            } else {
+                              const auto fb_err =
+                                  d.bundle_failure_fallback.fetch_add(1, std::memory_order_relaxed) + 1;
+                              d.LogMilestone("BUNDLE_FALLBACK", fb_err);
+                            }
+                            return decoded;
+                          });
+                    });
+              }
+              return std::move(pending).deferValue(
+                  [native](Result result) { return result.ok() ? folly::makeSemiFuture(std::move(result)) : native(); });
+            })
+        .deferValue([loader_ran](Result r) {
+          if (!loader_ran->load(std::memory_order_relaxed)) {
+            auto& d = footer_bundle::DiagCounters::Instance();
+            const auto hit_n = d.metadata_cache_hit.fetch_add(1, std::memory_order_relaxed) + 1;
+            d.LogMilestone("CACHE_HIT_ASYNC", hit_n);
           }
-          return std::move(pending).deferValue(
-              [native](Result result) { return result.ok() ? folly::makeSemiFuture(std::move(result)) : native(); });
+          return r;
         });
   }
 }
