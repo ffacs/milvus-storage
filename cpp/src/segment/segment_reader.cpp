@@ -128,8 +128,15 @@ class SegmentReaderImpl : public SegmentReader {
     auto needed_columns = std::make_shared<std::vector<std::string>>(storage_schema_->field_names());
     reader_ = api::Reader::create(column_groups_, storage_schema_, needed_columns, config_.properties);
 
+    if (config_.key_retriever) {
+      reader_->set_keyretriever(config_.key_retriever);
+    }
+
     for (const auto& [extracted_idx, field_id] : lob_column_indices_) {
-      const auto& lob = config_.lob_columns.at(field_id);
+      auto lob = config_.lob_columns.at(field_id);
+      if (!lob.key_retriever) {
+        lob.key_retriever = config_.key_retriever;
+      }
       ARROW_ASSIGN_OR_RAISE(auto lob_reader, lob_column::CreateLobColumnReader(fs_, lob));
       lob_readers_[extracted_idx] = std::move(lob_reader);
     }

@@ -348,6 +348,8 @@ arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::share
   if (!normalized.properties) {
     normalized.properties = std::make_shared<const api::Properties>();
   }
+  // File creation is lazy. Check Vortex encryption and Postscript limits upfront.
+  ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionProperties(normalized.properties, /*reject_disabled_params=*/true));
   return std::make_unique<LobColumnWriterImpl>(std::move(fs), normalized);
 }
 
