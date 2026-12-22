@@ -1021,7 +1021,7 @@ void loon_reset_context(void);
 /// opaque handle for SegmentWriter
 typedef uintptr_t LoonSegmentWriterHandle;
 
-/// configuration for TEXT column
+/// LOB configuration. The schema determines the data type (UTF-8 or binary, 32-bit offsets).
 typedef struct LoonLobColumnConfig {
   const char* lob_base_path;      // base path for LOB files
   int64_t field_id;               // field ID
@@ -1034,8 +1034,8 @@ typedef struct LoonLobColumnConfig {
 /// configuration for SegmentWriter
 typedef struct LoonSegmentWriterConfig {
   const char* segment_path;          // segment path for manifest and data
-  LoonLobColumnConfig* lob_columns;  // TEXT column configurations
-  size_t num_lob_columns;            // number of TEXT columns
+  LoonLobColumnConfig* lob_columns;  // LOB column configurations
+  size_t num_lob_columns;            // number of LOB columns
 } LoonSegmentWriterConfig;
 
 /// Encoder counters for one TEXT column. A failed write can advance the encoder
@@ -1073,8 +1073,15 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
 /**
  * @brief Writes a record batch to the segment
  *
+ * Supply the original schema's physical layout except for rewrite_mode
+ * columns, which must use binary LOB references with 32-bit offsets.
  * Imports top-level columns with independent ownership, without copying buffers.
  * For a valid handle and non-null array, consumes array on success and failure.
+ * Retry with a freshly exported array only after a known import or input
+ * validation failure before column processing. Errors during processing
+ * (including rewrite decoding) prevent further writes, flushes and close.
+ * The error code alone cannot distinguish these cases. If processing failed
+ * or the stage is uncertain, call loon_segment_writer_destroy and start over.
  *
  * @param handle SegmentWriter handle
  * @param array Arrow array representing the record batch
@@ -1084,6 +1091,8 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_write(LoonSegmentWriterHandle handl
 
 /**
  * @brief Flushes pending data to storage
+ *
+ * On failure, call loon_segment_writer_destroy without retrying or closing.
  *
  * @param handle SegmentWriter handle
  * @return result of FFI
@@ -1095,6 +1104,8 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_flush(LoonSegmentWriterHandle handl
  *
  * Commit the column groups and LOB files via Transaction. Look up TEXT summaries
  * by field_id and copy them before destroying the writer.
+ * On failure, call loon_segment_writer_destroy without retrying or committing.
+ * Output export can fail after the underlying writer has closed.
  *
  * @param handle SegmentWriter handle
  * @param out_output Write output populated on success
@@ -1104,6 +1115,8 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handl
 
 /**
  * @brief Destroys a SegmentWriter handle
+ *
+ * Destruction aborts an open writer. File cleanup is best effort.
  *
  * @param handle SegmentWriter handle to destroy
  */
@@ -1125,8 +1138,8 @@ typedef uintptr_t LoonSegmentReaderHandle;
 
 /// configuration for SegmentReader
 typedef struct LoonSegmentReaderConfig {
-  LoonLobColumnConfig* lob_columns;  ///< TEXT column configurations (reuses SegmentWriter's struct)
-  size_t num_lob_columns;            ///< number of TEXT columns
+  LoonLobColumnConfig* lob_columns;  ///< LOB column configurations (reuses SegmentWriter's struct)
+  size_t num_lob_columns;            ///< number of LOB columns
   int64_t read_buffer_size;          ///< read buffer size (0 = default 64MB)
 } LoonSegmentReaderConfig;
 
