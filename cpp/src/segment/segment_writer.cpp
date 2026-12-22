@@ -18,15 +18,107 @@
 #include <arrow/type.h>
 
 #include <exception>
+#include <regex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/common/encryption_util.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
+#include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/lob_column/lob_column_reader.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/writer.h"
 #include "segment/segment_schema.h"
 
 namespace milvus_storage::segment {
+
+namespace {
+
+bool HasEncryptionParameters(const api::Properties& props) {
+  return props.contains(PROPERTY_WRITER_ENC_KEY) || props.contains(PROPERTY_WRITER_ENC_META) ||
+         props.contains(PROPERTY_WRITER_ENC_ALGORITHM);
+}
+
+// Validate the actual destinations before any lazy file creation. Size-based
+// policies can only produce groups after sampling the first nonempty batch.
+arrow::Status PrepareEncryption(SegmentWriterConfig& config, const api::ColumnGroupPolicy& policy) {
+  const auto& props = config.properties;
+  ARROW_ASSIGN_OR_RAISE(auto enabled, api::GetValue<bool>(props, PROPERTY_WRITER_ENC_ENABLE));
+  if (!enabled && HasEncryptionParameters(*props)) {
+    return arrow::Status::Invalid("writer.enc.enable must be true when supplying encryption parameters");
+  }
+
+  std::string key, meta, algorithm;
+  if (enabled) {
+    ARROW_ASSIGN_OR_RAISE(key, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_KEY));
+    ARROW_ASSIGN_OR_RAISE(meta, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_META));
+    ARROW_ASSIGN_OR_RAISE(algorithm, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_ALGORITHM));
+
+    std::unordered_set<std::string> formats;
+    ARROW_ASSIGN_OR_RAISE(auto policy_name, api::GetValue<std::string>(props, PROPERTY_WRITER_POLICY));
+    if (policy_name == LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED) {
+      try {
+        for (const auto& group : policy.get_column_groups()) {
+          formats.insert(group->format);
+        }
+      } catch (const std::regex_error& e) {
+        return arrow::Status::Invalid("invalid schema-based column group pattern: ", e.what());
+      }
+    } else {
+      ARROW_ASSIGN_OR_RAISE(auto format, api::GetValue<std::string>(props, PROPERTY_WRITER_FORMAT));
+      formats.insert(format);
+    }
+    for (const auto& format : formats) {
+      if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+        return arrow::Status::Invalid("encryption is unsupported for format ", format);
+      }
+    }
+
+    if (formats.contains(LOON_FORMAT_PARQUET)) {
+      if (meta.empty()) {
+        return arrow::Status::Invalid("encrypted Parquet segments require nonempty writer.enc.meta");
+      }
+      ARROW_ASSIGN_OR_RAISE(auto raw_key, DecodeBase64EncryptionKey(key));
+      ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetWriterBackend(props));
+      const bool gcm = algorithm == ENCRYPTION_ALGORITHM_AES_GCM_V1;
+      if (backend == parquet::Backend::Rust) {
+        if (!gcm || raw_key.size() == 24) {
+          return arrow::Status::Invalid("Rust Parquet requires AES_GCM_V1 and a 16 or 32 byte key");
+        }
+      } else if (!gcm && algorithm != ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1) {
+        return arrow::Status::Invalid("unsupported Parquet encryption algorithm");
+      }
+    }
+    if (formats.contains(LOON_FORMAT_VORTEX)) {
+      ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionProperties(props));
+    }
+  }
+
+  for (auto& [id, lob] : config.lob_columns) {
+    if (!lob.properties) {
+      lob.properties = std::make_shared<const api::Properties>();
+    }
+    const bool explicit_options = HasEncryptionParameters(*lob.properties);
+    if (enabled && !explicit_options && !lob.properties->contains(PROPERTY_WRITER_ENC_ENABLE)) {
+      // Copy effective typed values, including defaults and binary metadata.
+      auto inherited = std::make_shared<api::Properties>(*lob.properties);
+      (*inherited)[PROPERTY_WRITER_ENC_ENABLE] = true;
+      (*inherited)[PROPERTY_WRITER_ENC_KEY] = key;
+      (*inherited)[PROPERTY_WRITER_ENC_META] = meta;
+      (*inherited)[PROPERTY_WRITER_ENC_ALGORITHM] = algorithm;
+      lob.properties = std::move(inherited);
+    } else {
+      ARROW_ASSIGN_OR_RAISE(auto lob_enabled, api::GetValue<bool>(lob.properties, PROPERTY_WRITER_ENC_ENABLE));
+      if (enabled != lob_enabled || (!enabled && explicit_options)) {
+        return arrow::Status::Invalid("inconsistent LOB encryption settings for field_id: ", id);
+      }
+    }
+  }
+  return arrow::Status::OK();
+}
+
+}  // namespace
 
 // implementation of SegmentWriter using api::Writer for regular columns
 class SegmentWriterImpl : public SegmentWriter {
@@ -56,13 +148,17 @@ class SegmentWriterImpl : public SegmentWriter {
   arrow::Status Init() {
     ARROW_ASSIGN_OR_RAISE(auto policy,
                           api::ColumnGroupPolicy::create_column_group_policy(config_.properties, storage_schema_));
+    ARROW_RETURN_NOT_OK(PrepareEncryption(config_, *policy));
 
     for (const auto& [col_idx, field_id] : lob_column_indices_) {
-      const auto& lob = config_.lob_columns.at(field_id);
+      auto& lob = config_.lob_columns.at(field_id);
       ARROW_ASSIGN_OR_RAISE(auto writer, lob_column::CreateLobColumnWriter(fs_, lob));
       lob_writers_[col_idx] = std::move(writer);
 
       if (lob.rewrite_mode) {
+        if (!lob.key_retriever) {
+          lob.key_retriever = config_.key_retriever;
+        }
         ARROW_ASSIGN_OR_RAISE(auto reader, lob_column::CreateLobColumnReader(fs_, lob));
         lob_readers_[col_idx] = std::move(reader);
       }
@@ -295,12 +391,6 @@ arrow::Result<std::unique_ptr<SegmentWriter>> SegmentWriter::Create(std::shared_
   // validate required properties for ColumnGroupPolicy
   if (!config.properties) {
     return arrow::Status::Invalid("Properties must not be null");
-  }
-
-  // Segment readers cannot reopen encrypted files or propagate keys to LOBs yet.
-  ARROW_ASSIGN_OR_RAISE(auto encrypted, api::GetValue<bool>(config.properties, PROPERTY_WRITER_ENC_ENABLE));
-  if (encrypted) {
-    return arrow::Status::NotImplemented("Segment encryption requires keyed Segment and LOB readers");
   }
 
   if (config.properties->find(PROPERTY_WRITER_POLICY) == config.properties->end()) {

@@ -113,7 +113,9 @@ To enable Talon on a remote filesystem, set `fs.talon.coordinator` to the coordi
 ### Upgrading for Vortex encryption
 
 Rebuild and relink all native C++ consumers against the matching headers and library.
-This change breaks the C++ ABI. `FormatReaderMetadata` changes layout. The format API adds a key retriever to the
+This change breaks the C++ ABI. `SegmentWriter::GetInputSchema()` changes the virtual
+table, and `SegmentWriterConfig`, `SegmentReaderConfig`, `LobColumnConfig` and
+`FormatReaderMetadata` change layout. The format API adds a key retriever to the
 `VortexFormatReader` and `VortexFooterReader` constructors, and the layout of
 `VortexFileWriter` changes. Replace old object files and shared libraries together.
 

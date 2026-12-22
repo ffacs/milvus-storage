@@ -334,7 +334,8 @@ class LobColumnWriterImpl : public LobColumnWriter {
   LobColumnWriterStats stats_;
 };
 
-static arrow::Result<std::unique_ptr<LobColumnWriter>> BuildLobWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
+// factory function to create LobColumnWriter
+arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
                                                                       const LobColumnConfig& config) {
   if (!fs || config.lob_base_path.empty()) {
     return arrow::Status::Invalid("LOB writer requires a filesystem and a non-empty lob_base_path");
@@ -347,18 +348,9 @@ static arrow::Result<std::unique_ptr<LobColumnWriter>> BuildLobWriter(std::share
   if (!normalized.properties) {
     normalized.properties = std::make_shared<const api::Properties>();
   }
+  // File creation is lazy. Check Vortex encryption and Postscript limits upfront.
+  ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionProperties(normalized.properties, /*reject_disabled_params=*/true));
   return std::make_unique<LobColumnWriterImpl>(std::move(fs), normalized);
-}
-
-arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
-                                                                      const LobColumnConfig& config) {
-  if (config.properties) {
-    ARROW_ASSIGN_OR_RAISE(auto encrypted, api::GetValue<bool>(config.properties, PROPERTY_WRITER_ENC_ENABLE));
-    if (encrypted) {
-      return arrow::Status::NotImplemented("LOB encryption requires a keyed LOB reader");
-    }
-  }
-  return BuildLobWriter(std::move(fs), config);
 }
 
 }  // namespace milvus_storage::lob_column

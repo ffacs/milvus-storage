@@ -714,6 +714,7 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * the same registration, even via a derived stream or chunk reader. Use a
  * bounded timeout and keep the callback alive until all associated handles
  * and streams have been released.
+ * These rules also apply to the SegmentReader and SegmentWriter entry points.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
  * before creating record batch readers, chunk readers, or calling take.
@@ -1071,6 +1072,18 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
                                                  LoonSegmentWriterHandle* out_handle);
 
 /**
+ * @brief Creates a writer with a callback for historical LOB keys in rewrite mode.
+ * Follow loon_reader_set_keyretriever callback rules. Keep key_retriever
+ * valid until the writer is closed or destroyed. Use distinct metadata for
+ * each key version and make the old LOB files available at lob_base_path.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowSchema* schema,
+                                                                   const LoonSegmentWriterConfig* config,
+                                                                   const LoonProperties* properties,
+                                                                   const char* (*key_retriever)(const char* metadata),
+                                                                   LoonSegmentWriterHandle* out_handle);
+
+/**
  * @brief Writes a record batch to the segment
  *
  * Supply the original schema's physical layout except for rewrite_mode
@@ -1169,6 +1182,23 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
                                                   const LoonSegmentReaderConfig* config,
                                                   const LoonProperties* properties,
                                                   LoonSegmentReaderHandle* out_handle);
+
+/**
+ * @brief Opens a segment with a shared key retriever for the main table and LOBs.
+ * Follow loon_reader_set_keyretriever callback rules. Keep key_retriever valid
+ * until the reader and all derived ArrowArrayStream and LoonChunkReaderHandle
+ * instances are released, including filtered streams that outlive the reader.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
+                                                                    int64_t version,
+                                                                    int64_t manifest_size,
+                                                                    struct ArrowSchema* schema,
+                                                                    const char** needed_columns,
+                                                                    int64_t num_columns,
+                                                                    const LoonSegmentReaderConfig* config,
+                                                                    const LoonProperties* properties,
+                                                                    const char* (*key_retriever)(const char* metadata),
+                                                                    LoonSegmentReaderHandle* out_handle);
 
 /**
  * @brief Gets an ArrowArrayStream from the SegmentReader

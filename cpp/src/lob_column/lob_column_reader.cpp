@@ -379,7 +379,8 @@ class LobColumnReaderImpl : public LobColumnReader {
     // Older C writers stored binary LOBs as text_data. Read the sole physical
     // column in Vortex's native view format without projecting a name up front.
     auto reader = std::make_shared<vortex::VortexFormatReader>(
-        fs, nullptr, BuildLOBFilePath(config.lob_base_path, file_id), config.properties, std::vector<std::string>{});
+        fs, nullptr, BuildLOBFilePath(config.lob_base_path, file_id), config.properties, std::vector<std::string>{},
+        /*file_size=*/0, /*footer_size=*/0, config.key_retriever);
     ARROW_RETURN_NOT_OK(reader->open());
     const auto schema = reader->get_schema();
     if (!schema || schema->num_fields() != 1) {
